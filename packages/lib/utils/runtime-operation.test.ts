@@ -232,6 +232,85 @@ it('keeps disabled-account auth failures informational using the fixed guard cod
   expect(failure.errorCode === 'ACCOUNT_DISABLED' && failure.level === 'info' && failure.httpStatus === 403).toBe(true);
 });
 
+it.each([
+  [AppErrorCode.MISSING_ENV_VAR, 500],
+  [AppErrorCode.RETRY_EXCEPTION, 500],
+  [AppErrorCode.SCHEMA_FAILED, 500],
+  [AppErrorCode.NOT_IMPLEMENTED, 501],
+  [AppErrorCode.UNAUTHORIZED, 401],
+  [AppErrorCode.NOT_FOUND, 404],
+  [AppErrorCode.INVALID_REQUEST, 400],
+  [AppErrorCode.UNKNOWN_ERROR, 500],
+] as const)('selects the effective AppError status for %s, direct or in a known cause', async (code, status) => {
+  const { selectRuntimeFailure } = await import('./runtime-operation');
+  const { TRPCError } = await import('@trpc/server');
+  const direct = new AppError(code, { message: 'SYNTHETIC_PRIVATE' });
+  for (const error of [direct, new TRPCError({ code: 'INTERNAL_SERVER_ERROR', cause: direct })]) {
+    const selected = selectRuntimeFailure(error);
+    expect(selected.errorCode === code && selected.httpStatus === status).toBe(true);
+    expect(selected.level === (status >= 500 ? 'error' : 'info')).toBe(true);
+    expect(JSON.stringify(selected).includes('SYNTHETIC_PRIVATE')).toBe(false);
+  }
+});
+
+it.each([
+  [AppErrorCode.MISSING_ENV_VAR, 500],
+  [AppErrorCode.RETRY_EXCEPTION, 500],
+  [AppErrorCode.SCHEMA_FAILED, 500],
+  [AppErrorCode.NOT_IMPLEMENTED, 501],
+] as const)('matches the actual tRPC HTTP status and error level for AppError %s', async (code, status) => {
+  const { procedure, router } = await import('../../trpc/server/trpc');
+  const { fetchRequestHandler } = await import('@trpc/server/adapters/fetch');
+  const { TRPCError } = await import('@trpc/server');
+  const { handleTrpcRouterError } = await import('../../trpc/utils/trpc-error-handler');
+  const app = router({
+    failed: procedure.query(() => {
+      throw new TRPCError({
+        code: 'INTERNAL_SERVER_ERROR',
+        cause: new AppError(code, { message: 'SYNTHETIC_PRIVATE' }),
+      });
+    }),
+  });
+  const response = await fetchRequestHandler({
+    endpoint: '/api/trpc',
+    req: new Request('http://localhost/api/trpc/failed'),
+    router: app,
+    createContext: () => context(),
+    onError: (opts) => handleTrpcRouterError(opts, 'trpc'),
+  });
+  expect(response.status === status).toBe(true);
+  expect(events().length === 1).toBe(true);
+  expect(events()[0].httpStatus === response.status && events()[0].level === 50 && events()[0].errorCode === code).toBe(
+    true,
+  );
+  expect(lines.join('').includes('SYNTHETIC_PRIVATE')).toBe(false);
+});
+
+it('honors valid explicit AppError statuses, ignores invalid ones, and keeps unknown failures internal', async () => {
+  const { selectRuntimeFailure } = await import('./runtime-operation');
+  const { TRPCError } = await import('@trpc/server');
+  for (const status of [403, 503]) {
+    const direct = new AppError(AppErrorCode.NOT_IMPLEMENTED, { statusCode: status });
+    for (const error of [direct, new TRPCError({ code: 'INTERNAL_SERVER_ERROR', cause: direct })]) {
+      const selected = selectRuntimeFailure(error);
+      expect(selected.httpStatus === status && selected.level === (status >= 500 ? 'error' : 'info')).toBe(true);
+    }
+  }
+  for (const statusCode of [NaN, Infinity, 399, 600, 500.5]) {
+    const selected = selectRuntimeFailure(new AppError(AppErrorCode.MISSING_ENV_VAR, { statusCode }));
+    expect(selected.httpStatus === 500 && selected.level === 'error').toBe(true);
+  }
+  for (const error of [
+    new Error('SYNTHETIC_PRIVATE'),
+    { code: 'SYNTHETIC_PRIVATE' },
+    new AppError('SYNTHETIC_PRIVATE'),
+  ]) {
+    const selected = selectRuntimeFailure(error);
+    expect(selected.errorCode === 'UNKNOWN_ERROR' && selected.level === 'error').toBe(true);
+    expect(JSON.stringify(selected).includes('SYNTHETIC_PRIVATE')).toBe(false);
+  }
+});
+
 it('keeps an HTTP failure before procedure middleware without a request path or duplicate', async () => {
   const { procedure, router } = await import('../../trpc/server/trpc');
   const { fetchRequestHandler } = await import('@trpc/server/adapters/fetch');

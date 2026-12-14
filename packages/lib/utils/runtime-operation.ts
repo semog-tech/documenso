@@ -2,7 +2,7 @@ import { TRPCError } from '@trpc/server';
 import { TRPC_ERROR_CODES_BY_KEY } from '@trpc/server/rpc';
 import pino, { type DestinationStream, type Logger } from 'pino';
 
-import { AppError, AppErrorCode } from '../errors/app-error';
+import { AppError, AppErrorCode, genericErrorCodeToTrpcErrorCodeMap } from '../errors/app-error';
 import { env } from './env';
 
 // Request summaries must stay JSON even when the general logger uses pino-pretty.
@@ -36,10 +36,12 @@ export const selectRuntimeFailure = (error: unknown, status?: number): RuntimeFa
   if (error instanceof AppError) {
     const errorCode = appCodes.has(error.code) ? error.code : 'UNKNOWN_ERROR';
     const appStatus = error.statusCode;
+    // Match the errorFormatter's mapping for known codes; never copy an error payload.
+    const mappedStatus = appCodes.has(error.code) ? genericErrorCodeToTrpcErrorCodeMap[error.code]?.status : undefined;
     const safeStatus =
       typeof appStatus === 'number' && Number.isInteger(appStatus) && appStatus >= 400 && appStatus <= 599
         ? appStatus
-        : httpStatus;
+        : (mappedStatus ?? httpStatus ?? 400);
     return {
       errorCode,
       httpStatus: safeStatus,

@@ -62,9 +62,17 @@ Diagnósticos reconhecem o erro direto ou nos campos próprios `err`/`error`, se
 invocar getters nem serializar o objeto.
 
 Recusas esperadas (`UNAUTHORIZED`, `NOT_FOUND`, `BAD_REQUEST`, códigos conhecidos
-de AppError sem status 5xx) ficam em `info`. Erro interno/desconhecido ou 5xx fica
+de AppError sem status efetivo 5xx) ficam em `info`. Erro interno/desconhecido ou 5xx fica
 em `error`; warnings genéricos continuam `warn`. O resumo preserva falha tratada,
 mesmo com `success: true`, com seu código técnico selecionado.
+Para AppError direto ou em `cause` conhecido de TRPCError, status explícito válido
+tem prioridade; sem ele, a seleção reutiliza
+`genericErrorCodeToTrpcErrorCodeMap` do módulo AppError, o mesmo mapa do
+`errorFormatter`, sem uma cópia local. Só depois vêm status HTTP disponível no
+contexto e o fallback 400. Assim `MISSING_ENV_VAR`, `RETRY_EXCEPTION` e
+`SCHEMA_FAILED` recebem 500/error e `NOT_IMPLEMENTED` recebe 501/error mesmo sem
+status explícito. O teste passa pelo middleware e adapter HTTP reais para os
+quatro códigos, conferindo HTTP e evento sem imprimir mensagens ou logs.
 O adapter deixa de duplicar uma falha já resumida: um WeakSet reconhece a mesma
 instância, consumida uma vez no callback, sem alterar o objeto de erro/retorno.
 Se não houve resumo (rota inexistente/contexto inválido, antes do middleware),
@@ -124,12 +132,13 @@ node node_modules/typescript/bin/tsc --noEmit -p tsconfig.runtime-logs.json
 node node_modules/typescript/bin/tsc -p tsconfig.runtime-logs.json --listFilesOnly
 ```
 
-Resultado local após revisão: 35 testes passam no config focado e da biblioteca;
+Resultado local final: 48 testes passam no config focado (os 35 casos anteriores
+mais 13 regressões de classificação AppError);
 o typecheck inclui explicitamente todos os 15 arquivos TS de integração/config/
 teste alterados. `--listFilesOnly` confirmou todos e uma closure de 4.595 arquivos,
 incluindo `apps/remix/server/router.ts`, appRouter e implementação API v1.
-O typecheck real foi executado serialmente no Mac (aproximadamente 9,9 s,
-2,5 GB de RSS e 3,2 GB de pico), como exceção documentada: este repo npm não está
+O typecheck real foi executado serialmente no Mac (aproximadamente 10,6 s,
+2,4 GB de RSS e 3,2 GB de pico), como exceção documentada: este repo npm não está
 na 4090 e o script remoto atual atende somente o semogapp/pnpm. Nenhum outro
 trabalho pesado foi iniciado em paralelo. Uma primeira execução encontrou erros
 de tipos nos novos overloads do bloqueador/destino/servidor; foram corrigidos.
@@ -196,13 +205,22 @@ Comandos da rodada de correção e resultados locais:
 | Comando | Exit code | Resultado |
 | --- | --- | --- |
 | Vitest config runtime, filtro `storage failure on recipient token route`, com implementação antiga temporária | 1 esperado | 3 falhas booleanas de privacidade; fonte restaurada imediatamente |
-| `vitest run --config vitest.runtime-logs.config.ts` | 0 | 35 testes, incluindo HTTP loopback real |
-| `vitest run --config packages/lib/vitest.config.ts --maxWorkers=1 packages/lib/utils/runtime-operation.test.ts` | 0 | 35 testes |
+| `vitest run --config vitest.runtime-logs.config.ts` | 0 | 48 testes, incluindo HTTP loopback real e regressões AppError |
+| Vitest runtime, filtro `effective AppError status\|actual tRPC HTTP status\|explicit AppError statuses`, antes da correção | 1 esperado | 13 regressões reproduzidas somente com asserções booleanas |
+| `vitest run --config packages/lib/vitest.config.ts --maxWorkers=1 packages/lib/utils/runtime-operation.test.ts` (rodada anterior) | 0 | 35 testes anteriores; não repetido sem necessidade nesta rodada |
 | `tsc --noEmit -p tsconfig.runtime-logs.json` | 0 | Todos os 15 TS alterados e sua closure, incluindo teste |
 | `tsc -p tsconfig.runtime-logs.json --listFilesOnly` | 0 | Inclusão dos 15 e dos três routers/implementação conferida |
 | Comando Biome do novo passo do workflow, executado literalmente | 0 | 16 arquivos; um aviso preexistente |
 | Parser YAML e comparação de job/runner/permissões/env | 0 | Mesmos job, runner, permissões e env; gatilho sem filtro de paths |
 | `git diff --check` e inspeção CR dos alterados | 0 | Sem erro ou CR |
+
+Na correção final de classificação, o typecheck dos mesmos 15 TS foi repetido
+serialmente e o Biome dos dois arquivos TS alterados passou sem aviso. A CI já
+inclui os novos testes pelo mesmo config, sem alteração adicional de workflow.
+Os 13 casos novos cobrem AppError direto/cause, os quatro códigos internos,
+recusas esperadas, desconhecido, 5xx explícito, override explícito válido e
+rejeição de status inválido. Nenhum controle negativo de privacidade antigo ou
+suíte extensa foi reexecutado nesta rodada.
 
 A CI a avaliar é a execução automática do novo SHA desta rodada; o verde do SHA
 anterior não aprova estas correções. A PR permanece em rascunho para nova revisão
