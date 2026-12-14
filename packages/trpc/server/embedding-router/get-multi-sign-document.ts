@@ -12,6 +12,7 @@ import {
 } from './get-multi-sign-document.types';
 
 export const getMultiSignDocumentRoute = procedure
+  .meta({ runtimeHasWork: true })
   .input(ZGetMultiSignDocumentRequestSchema)
   .output(ZGetMultiSignDocumentResponseSchema)
   .query(async ({ input, ctx: { metadata } }) => {

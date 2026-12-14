@@ -21,6 +21,7 @@ import {
   ZDownloadEnvelopeItemRequestParamsSchema,
   ZDownloadEnvelopeItemRequestQuerySchema,
 } from './download.types';
+import { downloadRuntimeLogging } from './runtime-logging';
 
 /**
  * Resolve and validate an API token from the Authorization header.
@@ -54,6 +55,7 @@ export const downloadRoute = new Hono<HonoEnv>()
    */
   .get(
     '/envelope/item/:envelopeItemId/download',
+    downloadRuntimeLogging,
     sValidator('param', ZDownloadEnvelopeItemRequestParamsSchema),
     sValidator('query', ZDownloadEnvelopeItemRequestQuerySchema),
     async (c) => {
@@ -147,6 +149,7 @@ export const downloadRoute = new Hono<HonoEnv>()
    */
   .get(
     '/envelope/:envelopeId/audit-log/download',
+    downloadRuntimeLogging,
     sValidator('param', ZDownloadEnvelopeAuditLogPdfRequestParamsSchema),
     async (c) => {
       const logger = c.get('logger');
@@ -221,6 +224,7 @@ export const downloadRoute = new Hono<HonoEnv>()
    */
   .get(
     '/envelope/:envelopeId/certificate/download',
+    downloadRuntimeLogging,
     sValidator('param', ZDownloadEnvelopeCertificatePdfRequestParamsSchema),
     async (c) => {
       const logger = c.get('logger');
@@ -319,66 +323,71 @@ export const downloadRoute = new Hono<HonoEnv>()
    * Download a document by its ID.
    * Requires API key authentication via Authorization header.
    */
-  .get('/document/:documentId/download', sValidator('param', ZDownloadDocumentRequestParamsSchema), async (c) => {
-    const logger = c.get('logger');
+  .get(
+    '/document/:documentId/download',
+    downloadRuntimeLogging,
+    sValidator('param', ZDownloadDocumentRequestParamsSchema),
+    async (c) => {
+      const logger = c.get('logger');
 
-    try {
-      const { documentId, version } = c.req.valid('param');
+      try {
+        const { documentId, version } = c.req.valid('param');
 
-      const apiToken = await resolveApiToken(c.req.header('authorization'));
+        const apiToken = await resolveApiToken(c.req.header('authorization'));
 
-      logger.info({
-        auth: 'api',
-        source: 'apiV2',
-        path: c.req.path,
-        userId: apiToken.user.id,
-        apiTokenId: apiToken.id,
-        documentId,
-        version,
-      });
+        logger.info({
+          auth: 'api',
+          source: 'apiV2',
+          path: c.req.path,
+          userId: apiToken.user.id,
+          apiTokenId: apiToken.id,
+          documentId,
+          version,
+        });
 
-      const envelope = await getEnvelopeById({
-        id: {
-          type: 'documentId',
-          id: documentId,
-        },
-        type: EnvelopeType.DOCUMENT,
-        userId: apiToken.user.id,
-        teamId: apiToken.teamId,
-      }).catch(() => null);
+        const envelope = await getEnvelopeById({
+          id: {
+            type: 'documentId',
+            id: documentId,
+          },
+          type: EnvelopeType.DOCUMENT,
+          userId: apiToken.user.id,
+          teamId: apiToken.teamId,
+        }).catch(() => null);
 
-      if (!envelope) {
-        return c.json({ error: 'Document not found' }, 404);
+        if (!envelope) {
+          return c.json({ error: 'Document not found' }, 404);
+        }
+
+        // Get the first envelope item (documents have exactly one)
+        const [envelopeItem] = envelope.envelopeItems;
+
+        if (!envelopeItem) {
+          return c.json({ error: 'Document item not found' }, 404);
+        }
+
+        if (!envelopeItem.documentData) {
+          return c.json({ error: 'Document data not found' }, 404);
+        }
+
+        return await handleEnvelopeItemFileRequest({
+          title: envelopeItem.title,
+          status: envelope.status,
+          documentData: envelopeItem.documentData,
+          version: version || 'signed',
+          isDownload: true,
+          context: c,
+        });
+      } catch (error) {
+        logger.error(error);
+
+        if (error instanceof AppError) {
+          const { status, body } = AppError.toRestAPIError(error);
+
+          return c.json({ error: body.message, code: error.code }, status);
+        }
+
+        return c.json({ error: 'Internal server error' }, 500);
       }
-
-      // Get the first envelope item (documents have exactly one)
-      const [envelopeItem] = envelope.envelopeItems;
-
-      if (!envelopeItem) {
-        return c.json({ error: 'Document item not found' }, 404);
-      }
-
-      if (!envelopeItem.documentData) {
-        return c.json({ error: 'Document data not found' }, 404);
-      }
-
-      return await handleEnvelopeItemFileRequest({
-        title: envelopeItem.title,
-        status: envelope.status,
-        documentData: envelopeItem.documentData,
-        version: version || 'signed',
-        isDownload: true,
-        context: c,
-      });
-    } catch (error) {
-      logger.error(error);
-
-      if (error instanceof AppError) {
-        const { status, body } = AppError.toRestAPIError(error);
-
-        return c.json({ error: body.message, code: error.code }, status);
-      }
-
-      return c.json({ error: 'Internal server error' }, 500);
-    }
-  });
+    },
+  );

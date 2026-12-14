@@ -1,10 +1,9 @@
 import { AppError, genericErrorCodeToTrpcErrorCodeMap } from '@documenso/lib/errors/app-error';
 import { getApiTokenByToken } from '@documenso/lib/server-only/public-api/get-api-token-by-token';
 import { assertUserNotDisabled } from '@documenso/lib/server-only/user/assert-user-not-disabled';
-import type { TrpcApiLog } from '@documenso/lib/types/api-logs';
 import type { ApiRequestMetadata } from '@documenso/lib/universal/extract-request-metadata';
-import { alphaid } from '@documenso/lib/universal/id';
 import { isAdmin } from '@documenso/lib/utils/is-admin';
+import { createRuntimeOperation } from '@documenso/lib/utils/runtime-operation';
 import { initTRPC, TRPCError } from '@trpc/server';
 import type { AnyZodObject } from 'zod';
 
@@ -13,6 +12,8 @@ import type { TrpcContext } from './context';
 
 // Can't import type from trpc-to-openapi because it breaks build, not sure why.
 export type TrpcRouteMeta = {
+  // Queries with side effects must opt in; mutations are always retained.
+  runtimeHasWork?: boolean;
   openapi?: {
     enabled?: boolean;
     method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
@@ -70,18 +71,7 @@ const t = initTRPC
 /**
  * Middlewares
  */
-export const authenticatedMiddleware = t.middleware(async ({ ctx, next, path, meta }) => {
-  // Auth-independent log bindings. `auth` is set per-branch below since it
-  // depends on which auth path was taken; `ctx.metadata.auth` here is still
-  // `null` (the resolved value is set in the `next()` call below).
-  const baseLogAttributes: TrpcApiLog = {
-    path,
-    auth: null,
-    source: ctx.metadata.source,
-    trpcMiddleware: 'authenticated',
-    unverifiedTeamId: ctx.teamId,
-  };
-
+export const authenticatedMiddleware = t.middleware(async ({ ctx, next, meta }) => {
   const authorizationHeader = ctx.req.headers.get('authorization');
 
   const isApiV2 = Boolean(meta?.openapi?.path);
@@ -101,16 +91,7 @@ export const authenticatedMiddleware = t.middleware(async ({ ctx, next, path, me
     // present in the DB (e.g. before `disableUser` runs) so we enforce here.
     assertUserNotDisabled(apiToken.user);
 
-    const trpcApiV2Logger = ctx.logger.child({
-      ...baseLogAttributes,
-      auth: 'api',
-      userId: apiToken.user.id,
-      apiTokenId: apiToken.id,
-    } satisfies TrpcApiLog);
-
-    trpcApiV2Logger.info({
-      position: 'trpcProcedure',
-    });
+    const trpcApiV2Logger = ctx.logger;
 
     return await next({
       ctx: {
@@ -150,20 +131,7 @@ export const authenticatedMiddleware = t.middleware(async ({ ctx, next, path, me
   // authenticated TRPC call here.
   assertUserNotDisabled(ctx.user);
 
-  // Recreate the logger with a sub request ID to differentiate between batched
-  // requests, as well as identifying attributes so every subsequent log line
-  // (including errors) inherits them.
-  const trpcSessionLogger = ctx.logger.child({
-    ...baseLogAttributes,
-    auth: 'session',
-    nonBatchedRequestId: alphaid(),
-    userId: ctx.user.id,
-    apiTokenId: null,
-  } satisfies TrpcApiLog);
-
-  trpcSessionLogger.info({
-    position: 'trpcProcedure',
-  });
+  const trpcSessionLogger = ctx.logger;
 
   return await next({
     ctx: {
@@ -185,15 +153,7 @@ export const authenticatedMiddleware = t.middleware(async ({ ctx, next, path, me
   });
 });
 
-export const maybeAuthenticatedMiddleware = t.middleware(async ({ ctx, next, path, meta }) => {
-  const baseLogAttributes: TrpcApiLog = {
-    path,
-    auth: null,
-    source: ctx.metadata.source,
-    trpcMiddleware: 'maybeAuthenticated',
-    unverifiedTeamId: ctx.teamId,
-  };
-
+export const maybeAuthenticatedMiddleware = t.middleware(async ({ ctx, next, meta }) => {
   const authorizationHeader = ctx.req.headers.get('authorization');
 
   const isApiV2 = Boolean(meta?.openapi?.path);
@@ -214,18 +174,7 @@ export const maybeAuthenticatedMiddleware = t.middleware(async ({ ctx, next, pat
     // anonymous here — we reject.
     assertUserNotDisabled(apiToken.user);
 
-    // Attach identifying attributes to the logger so every subsequent log line
-    // within this request (including errors) inherits them.
-    const trpcApiV2Logger = ctx.logger.child({
-      ...baseLogAttributes,
-      auth: 'api',
-      userId: apiToken.user.id,
-      apiTokenId: apiToken.id,
-    } satisfies TrpcApiLog);
-
-    trpcApiV2Logger.info({
-      position: 'trpcProcedure',
-    });
+    const trpcApiV2Logger = ctx.logger;
 
     return await next({
       ctx: {
@@ -261,24 +210,9 @@ export const maybeAuthenticatedMiddleware = t.middleware(async ({ ctx, next, pat
   const sessionUser = ctx.user && !ctx.user.disabled ? ctx.user : null;
   const sessionRecord = sessionUser ? ctx.session : null;
 
-  // Resolve `auth` once so it stays in sync between the logger bindings and
-  // the outgoing metadata.
   const auth = sessionRecord ? 'session' : null;
 
-  // Recreate the logger with a sub request ID to differentiate between batched
-  // requests, as well as identifying attributes so every subsequent log line
-  // (including errors) inherits them.
-  const trpcSessionLogger = ctx.logger.child({
-    ...baseLogAttributes,
-    auth,
-    nonBatchedRequestId: alphaid(),
-    userId: sessionUser?.id,
-    apiTokenId: null,
-  } satisfies TrpcApiLog);
-
-  trpcSessionLogger.info({
-    position: 'trpcProcedure',
-  });
+  const trpcSessionLogger = ctx.logger;
 
   return await next({
     ctx: {
@@ -301,7 +235,7 @@ export const maybeAuthenticatedMiddleware = t.middleware(async ({ ctx, next, pat
   });
 });
 
-export const adminMiddleware = t.middleware(async ({ ctx, next, path }) => {
+export const adminMiddleware = t.middleware(async ({ ctx, next }) => {
   if (!ctx.session || !ctx.user) {
     throw new TRPCError({
       code: 'UNAUTHORIZED',
@@ -321,23 +255,7 @@ export const adminMiddleware = t.middleware(async ({ ctx, next, path }) => {
     });
   }
 
-  // Recreate the logger with a sub request ID to differentiate between batched
-  // requests, as well as identifying attributes so every subsequent log line
-  // (including errors) inherits them.
-  const trpcSessionLogger = ctx.logger.child({
-    nonBatchedRequestId: alphaid(),
-    unverifiedTeamId: ctx.teamId,
-    path,
-    auth: 'session',
-    source: ctx.metadata.source,
-    userId: ctx.user.id,
-    apiTokenId: null,
-    trpcMiddleware: 'admin',
-  } satisfies TrpcApiLog);
-
-  trpcSessionLogger.info({
-    position: 'trpcProcedure',
-  });
+  const trpcSessionLogger = ctx.logger;
 
   return await next({
     ctx: {
@@ -358,24 +276,8 @@ export const adminMiddleware = t.middleware(async ({ ctx, next, path }) => {
   });
 });
 
-export const procedureMiddleware = t.middleware(async ({ ctx, next, path }) => {
-  // Recreate the logger with a sub request ID to differentiate between batched
-  // requests, as well as identifying attributes so every subsequent log line
-  // (including errors) inherits them.
-  const trpcSessionLogger = ctx.logger.child({
-    nonBatchedRequestId: alphaid(),
-    unverifiedTeamId: ctx.teamId,
-    path,
-    auth: ctx.metadata.auth,
-    source: ctx.metadata.source,
-    userId: ctx.user?.id,
-    apiTokenId: null,
-    trpcMiddleware: 'procedure',
-  } satisfies TrpcApiLog);
-
-  trpcSessionLogger.info({
-    position: 'trpcProcedure',
-  });
+export const procedureMiddleware = t.middleware(async ({ ctx, next }) => {
+  const trpcSessionLogger = ctx.logger;
 
   return await next({
     ctx: {
@@ -389,8 +291,35 @@ export const procedureMiddleware = t.middleware(async ({ ctx, next, path }) => {
  * Routers and Procedures
  */
 export const router = t.router;
-export const procedure = t.procedure.use(procedureMiddleware);
-export const authenticatedProcedure = t.procedure.use(authenticatedMiddleware);
+export const runtimeLoggingMiddleware = t.middleware(async ({ ctx, next, type, meta, path }) => {
+  const operation = createRuntimeOperation({
+    operation: path,
+    source: ctx.metadata.source,
+    type,
+    // Token authentication reserves API quota (a DB upsert, possibly an alert)
+    // even for queries. Retain those attempts conservatively, including bypasses.
+    hasWork: meta?.runtimeHasWork || (Boolean(meta?.openapi?.path) && ctx.req.headers.has('authorization')),
+  });
+  let success = false;
+  let failure: unknown;
+  try {
+    const result = await next({ ctx: { ...ctx, logger: operation.logger } });
+    success = result.ok;
+    if (!result.ok) {
+      failure = result.error;
+    }
+    return result;
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    operation.finish(success, failure);
+  }
+});
+
+const observedProcedure = t.procedure.use(runtimeLoggingMiddleware);
+export const procedure = observedProcedure.use(procedureMiddleware);
+export const authenticatedProcedure = observedProcedure.use(authenticatedMiddleware);
 // While this is functionally the same as `procedure`, it's useful for indicating purpose
-export const maybeAuthenticatedProcedure = t.procedure.use(maybeAuthenticatedMiddleware);
-export const adminProcedure = t.procedure.use(adminMiddleware);
+export const maybeAuthenticatedProcedure = observedProcedure.use(maybeAuthenticatedMiddleware);
+export const adminProcedure = observedProcedure.use(adminMiddleware);

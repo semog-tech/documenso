@@ -639,9 +639,6 @@ export const fieldRouter = router({
         error: err instanceof AppError ? `[${err.code}]: ${err.message}` : String(err),
       });
 
-      // Raw console.log incase we're somehow deailing with a funky error object that doesn't serialize well.
-      console.log('Error signing field with token', err);
-
       // Rethrow the error so that the client receives the appropriate error response.
       throw err;
     }
@@ -673,8 +670,6 @@ export const fieldRouter = router({
           message: 'Error removing signed field with token',
           error: err instanceof AppError ? `[${err.code}]: ${err.message}` : String(err),
         });
-
-        console.log('Error removing signed field with token', err);
 
         // Rethrow the error so that the client receives the appropriate error response.
         throw err;

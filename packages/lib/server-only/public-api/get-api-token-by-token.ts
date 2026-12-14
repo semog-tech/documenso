@@ -1,7 +1,7 @@
 import { prisma } from '@documenso/prisma';
 
 import { AppError, AppErrorCode } from '../../errors/app-error';
-import { logger } from '../../utils/logger';
+import { runtimeOperationLogger } from '../../utils/runtime-operation';
 import { hashString } from '../auth/hash';
 import { assertOrganisationRatesAndLimits } from '../rate-limit/assert-organisation-rates-and-limits';
 
@@ -113,12 +113,8 @@ export const getApiTokenByToken = async ({ token, bypassRateLimit = false }: Get
           lastUsedAt: new Date(),
         },
       })
-      .catch((err) => {
-        logger.warn({
-          msg: 'Failed to update API token lastUsedAt',
-          apiTokenId: apiToken.id,
-          err,
-        });
+      .catch(() => {
+        runtimeOperationLogger.warn({ evento: 'documenso.api_token.last_used_update_failed' });
       });
   }
 

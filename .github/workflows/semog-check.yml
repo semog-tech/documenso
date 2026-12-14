@@ -47,6 +47,32 @@ jobs:
       - name: Check signing types and their included tests
         run: node node_modules/typescript/bin/tsc --noEmit -p tsconfig.semog-signing.json
 
+      - name: Check runtime log integration and test types
+        run: node node_modules/typescript/bin/tsc --noEmit -p tsconfig.runtime-logs.json
+
+      - name: Test runtime logs and isolated HTTP integration
+        run: node node_modules/vitest/vitest.mjs run --config vitest.runtime-logs.config.ts
+
+      - name: Check runtime log formatting and lint
+        run: >-
+          node node_modules/@biomejs/biome/bin/biome check
+          apps/remix/server/api/download/download.ts
+          apps/remix/server/api/download/runtime-logging.ts
+          apps/remix/server/api/files/files.helpers.ts
+          packages/api/v1/middleware/authenticated.ts
+          packages/lib/server-only/public-api/get-api-token-by-token.ts
+          packages/lib/utils/runtime-operation.ts
+          packages/lib/utils/runtime-operation.test.ts
+          packages/trpc/server/context.ts
+          packages/trpc/server/embedding-router/get-multi-sign-document.ts
+          packages/trpc/server/field-router/router.ts
+          packages/trpc/server/recipient-router/router.ts
+          packages/trpc/server/trpc.ts
+          packages/trpc/utils/trpc-error-handler.ts
+          scripts/runtime-logs-network-block.ts
+          vitest.runtime-logs.config.ts
+          tsconfig.runtime-logs.json
+
       - name: Test the native signing bridge
         run: >-
           node node_modules/vitest/vitest.mjs run

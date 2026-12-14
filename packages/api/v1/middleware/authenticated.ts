@@ -1,18 +1,17 @@
 import { AppError, AppErrorCode } from '@documenso/lib/errors/app-error';
 import { getApiTokenByToken } from '@documenso/lib/server-only/public-api/get-api-token-by-token';
-import type { BaseApiLog, RootApiLog } from '@documenso/lib/types/api-logs';
 import type { ApiRequestMetadata } from '@documenso/lib/universal/extract-request-metadata';
 import { extractRequestMetadata } from '@documenso/lib/universal/extract-request-metadata';
-import { nanoid } from '@documenso/lib/universal/id';
-import { logger } from '@documenso/lib/utils/logger';
+import { createRuntimeOperation } from '@documenso/lib/utils/runtime-operation';
 import type { Team, User } from '@prisma/client';
+import type { AppRoute } from '@ts-rest/core';
 import type { TsRestRequest } from '@ts-rest/serverless';
 import type { Logger } from 'pino';
 
 type B = {
-  // appRoute: any;
   request: TsRestRequest;
   responseHeaders: Headers;
+  appRoute: Pick<AppRoute, 'method' | 'path'>;
 };
 
 export const authenticatedMiddleware = <
@@ -33,20 +32,21 @@ export const authenticatedMiddleware = <
     options: { metadata: ApiRequestMetadata; logger: Logger },
   ) => Promise<R>,
 ) => {
-  return async (args: T, { request }: B) => {
-    const requestMetadata = extractRequestMetadata(request);
-
-    const apiLogger = logger.child({
-      ipAddress: requestMetadata.ipAddress,
-      userAgent: requestMetadata.userAgent,
-      requestId: nanoid(),
-    } satisfies RootApiLog);
-
-    const infoToLog: BaseApiLog = {
-      auth: 'api',
+  return async (args: T, { request, appRoute }: B) => {
+    // The v1 contract uses GET for reads and POST/PATCH/DELETE for writes.
+    // Do not log request.url: it contains business IDs and query parameters.
+    const operation = createRuntimeOperation({
       source: 'apiV1',
-      path: request.url,
-    };
+      operation: appRoute.path,
+      type: appRoute.method === 'GET' ? 'query' : 'mutation',
+      // Authentication reserves monthly API quota even for GET requests.
+      hasWork: true,
+    });
+    let success = false;
+    let failure: unknown;
+    let status: number | undefined;
+    const requestMetadata = extractRequestMetadata(request);
+    const apiLogger = operation.logger;
 
     try {
       const { authorization } = args.headers;
@@ -68,12 +68,6 @@ export const authenticatedMiddleware = <
         });
       }
 
-      apiLogger.info({
-        ...infoToLog,
-        userId: apiToken.user.id,
-        apiTokenId: apiToken.id,
-      } satisfies BaseApiLog);
-
       const metadata: ApiRequestMetadata = {
         requestMetadata,
         source: 'apiV1',
@@ -85,7 +79,7 @@ export const authenticatedMiddleware = <
         },
       };
 
-      return await handler(
+      const result = await handler(
         {
           ...args,
           req: request,
@@ -94,12 +88,11 @@ export const authenticatedMiddleware = <
         apiToken.team,
         { metadata, logger: apiLogger },
       );
+      success = result.status < 400;
+      status = result.status;
+      return result;
     } catch (err) {
-      apiLogger.info({
-        ...infoToLog,
-        error: err,
-      });
-
+      failure = err;
       let message = 'Unauthorized';
 
       if (err instanceof AppError) {
@@ -120,6 +113,8 @@ export const authenticatedMiddleware = <
           message,
         },
       } as const;
+    } finally {
+      operation.finish(success, failure, status);
     }
   };
 };
