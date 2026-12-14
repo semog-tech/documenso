@@ -1,0 +1,9 @@
+{
+  "extends": "./packages/tsconfig/base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "types": ["node"]
+  },
+  "include": ["packages/lib/utils/runtime-operation.ts", "scripts/runtime-logs-network-block.ts"],
+  "exclude": ["node_modules"]
+}

@@ -121,7 +121,7 @@ const handleStaticFileRequest = async ({
     type: documentData.type,
     data: documentDataToUse,
   }).catch((error) => {
-    console.error(error);
+    c.get('logger').error(error);
 
     return null;
   });
@@ -225,7 +225,7 @@ const handlePendingFileRequest = async ({
     type: documentData.type,
     data: documentData.initialData,
   }).catch((error) => {
-    console.error(error);
+    c.get('logger').error(error);
 
     return null;
   });
