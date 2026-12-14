@@ -43,6 +43,8 @@ export const authenticatedMiddleware = <
       hasWork: true,
     });
     let success = false;
+    let failure: unknown;
+    let status: number | undefined;
     const requestMetadata = extractRequestMetadata(request);
     const apiLogger = operation.logger;
 
@@ -87,8 +89,10 @@ export const authenticatedMiddleware = <
         { metadata, logger: apiLogger },
       );
       success = result.status < 400;
+      status = result.status;
       return result;
     } catch (err) {
+      failure = err;
       let message = 'Unauthorized';
 
       if (err instanceof AppError) {
@@ -110,7 +114,7 @@ export const authenticatedMiddleware = <
         },
       } as const;
     } finally {
-      operation.finish(success);
+      operation.finish(success, failure, status);
     }
   };
 };

@@ -17,6 +17,6 @@ export const downloadRuntimeLogging: MiddlewareHandler<HonoEnv> = async (c, next
     await next();
     success = c.res.status < 400 && !c.error;
   } finally {
-    operation.finish(success);
+    operation.finish(success, c.error, c.res.status);
   }
 };

@@ -301,12 +301,19 @@ export const runtimeLoggingMiddleware = t.middleware(async ({ ctx, next, type, m
     hasWork: meta?.runtimeHasWork || (Boolean(meta?.openapi?.path) && ctx.req.headers.has('authorization')),
   });
   let success = false;
+  let failure: unknown;
   try {
     const result = await next({ ctx: { ...ctx, logger: operation.logger } });
     success = result.ok;
+    if (!result.ok) {
+      failure = result.error;
+    }
     return result;
+  } catch (error) {
+    failure = error;
+    throw error;
   } finally {
-    operation.finish(success);
+    operation.finish(success, failure);
   }
 });
 

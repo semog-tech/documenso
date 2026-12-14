@@ -5,6 +5,7 @@ import { generatePartialSignedPdf } from '@documenso/lib/server-only/pdf/generat
 import { getTeamById } from '@documenso/lib/server-only/team/get-team';
 import { sha256 } from '@documenso/lib/universal/crypto';
 import { getFileServerSide } from '@documenso/lib/universal/upload/get-file.server';
+import { runtimeOperationLogger, selectRuntimeFailure } from '@documenso/lib/utils/runtime-operation';
 import { prisma } from '@documenso/prisma';
 import {
   type DocumentDataType,
@@ -121,7 +122,11 @@ const handleStaticFileRequest = async ({
     type: documentData.type,
     data: documentDataToUse,
   }).catch((error) => {
-    c.get('logger').error(error);
+    const failure = selectRuntimeFailure(error);
+    runtimeOperationLogger[failure.level]({
+      evento: 'documenso.files.storage_read_failed',
+      errorCode: failure.errorCode,
+    });
 
     return null;
   });
@@ -225,7 +230,11 @@ const handlePendingFileRequest = async ({
     type: documentData.type,
     data: documentData.initialData,
   }).catch((error) => {
-    c.get('logger').error(error);
+    const failure = selectRuntimeFailure(error);
+    runtimeOperationLogger[failure.level]({
+      evento: 'documenso.files.storage_read_failed',
+      errorCode: failure.errorCode,
+    });
 
     return null;
   });

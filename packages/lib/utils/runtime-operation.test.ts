@@ -1,5 +1,9 @@
+import dns from 'node:dns';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { get } from 'node:http';
 import { connect } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Writable } from 'node:stream';
 import { connect as connectTls } from 'node:tls';
 import { TsRestRequest } from '@ts-rest/serverless';
@@ -7,15 +11,30 @@ import { Hono } from 'hono';
 import { pino } from 'pino';
 import { afterAll, beforeEach, expect, it, vi } from 'vitest';
 import { z } from 'zod';
+import type { HonoEnv } from '../../../apps/remix/server/router';
 import { AppError, AppErrorCode } from '../errors/app-error';
-import { createRuntimeOperation, runtimeOperationLogger } from './runtime-operation';
+import { createRuntimeOperation, createRuntimeOperationLogger, runtimeOperationLogger } from './runtime-operation';
 
-const { tokenLookup } = vi.hoisted(() => ({ tokenLookup: vi.fn() }));
+const { restoreRuntimeLogsNetwork, allowRuntimeLogsLoopback } = await vi.hoisted(async () => {
+  vi.stubEnv('NEXT_PRIVATE_LOGGER_FILE_PATH', '');
+  return await import('../../../scripts/runtime-logs-network-block');
+});
+const { tokenLookup, storageRead, fieldRead } = vi.hoisted(() => ({
+  tokenLookup: vi.fn(),
+  storageRead: vi.fn(),
+  fieldRead: vi.fn(),
+}));
+vi.mock('@documenso/auth/server/lib/utils/get-session', () => ({ getOptionalSession: vi.fn() }));
+vi.mock('@documenso/lib/server-only/embedding-presign/verify-embedding-presign-token', () => ({
+  verifyEmbeddingPresignToken: vi.fn(),
+}));
+vi.mock('@documenso/lib/server-only/pdf/generate-partial-signed-pdf', () => ({ generatePartialSignedPdf: vi.fn() }));
+vi.mock('@documenso/lib/server-only/team/get-team', () => ({ getTeamById: vi.fn() }));
+vi.mock('@documenso/lib/universal/upload/get-file.server', () => ({ getFileServerSide: storageRead }));
 vi.mock('@documenso/lib/server-only/public-api/get-api-token-by-token', () => ({
   getApiTokenByToken: tokenLookup,
 }));
-vi.mock('@documenso/prisma', () => ({ prisma: {} }));
-vi.mock('@prisma/client', () => ({ Role: { ADMIN: 'ADMIN' } }));
+vi.mock('@documenso/prisma', () => ({ prisma: { field: { findMany: fieldRead } } }));
 
 const lines: string[] = [];
 const sink = pino(
@@ -31,6 +50,7 @@ vi.mock('@documenso/lib/utils/logger', () => ({ logger: pino({ level: 'silent' }
 afterAll(() => {
   vi.restoreAllMocks();
   restoreRuntimeLogsNetwork();
+  vi.unstubAllEnvs();
 });
 
 beforeEach(() => {
@@ -61,11 +81,230 @@ const context = (source: 'app' | 'apiV2' = 'app') => ({
 
 const events = (): Record<string, unknown>[] => lines.map((line) => JSON.parse(line));
 
+it('mirrors safe JSON to an explicitly configured file and stdout without pretty formatting', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'documenso-runtime-file-'));
+  const output: string[] = [];
+  const filePath = join(directory, 'runtime.jsonl');
+  const destination = createRuntimeOperationLogger(filePath, {
+    write: (line) => {
+      output.push(line);
+    },
+  });
+  try {
+    destination.logger.info({ evento: 'local-test', count: 1 });
+    await destination.close();
+    const file = await readFile(filePath, 'utf8');
+    expect(file === output.join('')).toBe(true);
+    expect(file.trim().split('\n').length === 1).toBe(true);
+    expect(JSON.parse(file).evento === 'local-test').toBe(true);
+  } finally {
+    await rm(directory, { recursive: true });
+  }
+});
+
 it('blocks TCP, TLS, HTTP and fetch before application service modules load', async () => {
   expect(() => connect(443, 'example.invalid')).toThrow('LOCAL_TEST_NETWORK_BLOCKED');
   expect(() => connectTls(443, 'example.invalid')).toThrow('LOCAL_TEST_NETWORK_BLOCKED');
   expect(() => get('http://example.invalid')).toThrow('LOCAL_TEST_NETWORK_BLOCKED');
   await expect(fetch('https://example.invalid')).rejects.toThrow('LOCAL_TEST_NETWORK_BLOCKED');
+  expect(() => dns.lookup('example.invalid', () => undefined)).toThrow('LOCAL_TEST_NETWORK_BLOCKED');
+  expect(() => dns.resolve('example.invalid', () => undefined)).toThrow('LOCAL_TEST_NETWORK_BLOCKED');
+  expect(() => dns.promises.lookup('example.invalid')).toThrow('LOCAL_TEST_NETWORK_BLOCKED');
+  expect(() => dns.promises.resolveTxt('example.invalid')).toThrow('LOCAL_TEST_NETWORK_BLOCKED');
+  expect(() => new dns.Resolver().resolveTxt('example.invalid', () => undefined)).toThrow('LOCAL_TEST_NETWORK_BLOCKED');
+});
+
+it.each([
+  'original',
+  'signed',
+  'pending',
+] as const)('storage failure on recipient token route (%s) never inherits request bindings', async (version) => {
+  const { handleEnvelopeItemFileRequest } = await import('../../../apps/remix/server/api/files/files.helpers');
+  const { DocumentStatus, DocumentDataType } = await import('@prisma/client');
+  const path = `/api/files/token/SYNTHETIC_TOKEN_X/envelopeItem/local/download/${version}`;
+  storageRead.mockRejectedValueOnce(new Error('SYNTHETIC_STORAGE_PRIVATE_MESSAGE'));
+  fieldRead.mockResolvedValue([]);
+  const requestLogger = sink.child({ requestPath: path, ipAddress: '192.0.2.42', userAgent: 'SYNTHETIC_UA_X' });
+  const app = new Hono<HonoEnv>().get('/api/files/token/:token/envelopeItem/:id/download/:version', (c) => {
+    c.set('logger', requestLogger);
+    c.header('x-local-header', 'preserved');
+    const common = {
+      title: 'Local.pdf',
+      documentData: { type: DocumentDataType.S3_PATH, data: 'local', initialData: 'local' },
+      isDownload: true,
+      context: c,
+    };
+    return version === 'pending'
+      ? handleEnvelopeItemFileRequest({
+          ...common,
+          version,
+          envelopeItemId: 'local',
+          envelope: { id: 'local', status: DocumentStatus.PENDING, internalVersion: 2, recipients: [] },
+        })
+      : handleEnvelopeItemFileRequest({ ...common, version, status: DocumentStatus.COMPLETED });
+  });
+  const response = await app.request(`http://localhost${path}`);
+  expect(response.status === 404).toBe(true);
+  expect(response.headers.get('x-local-header') === 'preserved').toBe(true);
+  expect(JSON.stringify(await response.json()) === JSON.stringify({ error: 'File not found' })).toBe(true);
+  expect(lines.length === 1).toBe(true);
+  expect(/SYNTHETIC|192\.0\.2\.42|requestPath|ipAddress|userAgent|stack|cause/.test(lines.join(''))).toBe(false);
+  expect(events()[0].evento === 'documenso.files.storage_read_failed').toBe(true);
+});
+
+it.each([
+  'UNAUTHORIZED',
+  'NOT_FOUND',
+  'BAD_REQUEST',
+  'PAYMENT_REQUIRED',
+  'INTERNAL_SERVER_ERROR',
+  'SERVICE_UNAVAILABLE',
+] as const)('HTTP tRPC failure %s has one summary with safe code and proportional level', async (code) => {
+  const { procedure, router } = await import('../../trpc/server/trpc');
+  const { handleTrpcRouterError } = await import('../../trpc/utils/trpc-error-handler');
+  const { fetchRequestHandler } = await import('@trpc/server/adapters/fetch');
+  const { TRPCError } = await import('@trpc/server');
+  const app = router({
+    failed: procedure.query(() => {
+      throw new TRPCError({ code, message: 'SYNTHETIC_PRIVATE_MESSAGE' });
+    }),
+  });
+  const response = await fetchRequestHandler({
+    endpoint: '/api/trpc',
+    req: new Request('http://localhost/api/trpc/failed'),
+    router: app,
+    createContext: () => context(),
+    onError: (opts) => handleTrpcRouterError(opts, 'trpc'),
+  });
+  expect(response.status >= 400).toBe(true);
+  expect(events().length === 1).toBe(true);
+  expect(events()[0].errorCode === code).toBe(true);
+  expect(events()[0].level === (code === 'INTERNAL_SERVER_ERROR' || code === 'SERVICE_UNAVAILABLE' ? 50 : 30)).toBe(
+    true,
+  );
+  expect(lines.join('').includes('SYNTHETIC_PRIVATE_MESSAGE')).toBe(false);
+});
+
+it('keeps pre-middleware failures and selects only trusted codes', async () => {
+  const { selectRuntimeFailure } = await import('./runtime-operation');
+  const { handleTrpcRouterError } = await import('../../trpc/utils/trpc-error-handler');
+  const { TRPCError } = await import('@trpc/server');
+  handleTrpcRouterError(
+    {
+      error: new TRPCError({ code: 'BAD_REQUEST', message: 'SYNTHETIC_PRIVATE' }),
+      ctx: undefined,
+      path: 'SYNTHETIC_PRIVATE',
+    },
+    'trpc',
+  );
+  handleTrpcRouterError(
+    {
+      error: new TRPCError({
+        code: 'INTERNAL_SERVER_ERROR',
+        cause: new AppError(AppErrorCode.INVALID_REQUEST, { message: 'SYNTHETIC_PRIVATE' }),
+      }),
+      ctx: undefined,
+      path: undefined,
+    },
+    'trpc',
+  );
+  const operation = createRuntimeOperation({ operation: 'local', source: 'app', type: 'query' }, sink);
+  operation.logger.error({ err: new AppError(AppErrorCode.NOT_FOUND, { message: 'SYNTHETIC_PRIVATE' }) });
+  operation.finish(true);
+  const unsafe = selectRuntimeFailure({ code: 'SYNTHETIC_PRIVATE', name: 'SYNTHETIC_PRIVATE' });
+  const custom = selectRuntimeFailure(new AppError('SYNTHETIC_PRIVATE'));
+  expect(unsafe.errorCode === 'UNKNOWN_ERROR' && custom.errorCode === 'UNKNOWN_ERROR').toBe(true);
+  expect(events().every((event) => event.level === 30)).toBe(true);
+  expect(events().map((event) => event.errorCode)).toEqual([
+    'BAD_REQUEST',
+    'INVALID_REQUEST',
+    'NOT_FOUND',
+    'NOT_FOUND',
+  ]);
+  expect(lines.join('').includes('SYNTHETIC_PRIVATE')).toBe(false);
+});
+
+it('keeps disabled-account auth failures informational using the fixed guard code', async () => {
+  const { selectRuntimeFailure } = await import('./runtime-operation');
+  const failure = selectRuntimeFailure(
+    new AppError('ACCOUNT_DISABLED', { message: 'SYNTHETIC_PRIVATE', statusCode: 403 }),
+  );
+  expect(failure.errorCode === 'ACCOUNT_DISABLED' && failure.level === 'info' && failure.httpStatus === 403).toBe(true);
+});
+
+it('keeps an HTTP failure before procedure middleware without a request path or duplicate', async () => {
+  const { procedure, router } = await import('../../trpc/server/trpc');
+  const { fetchRequestHandler } = await import('@trpc/server/adapters/fetch');
+  const { handleTrpcRouterError } = await import('../../trpc/utils/trpc-error-handler');
+  const response = await fetchRequestHandler({
+    endpoint: '/api/trpc',
+    router: router({ local: procedure.query(() => true) }),
+    req: new Request('http://localhost/api/trpc/SYNTHETIC_PRIVATE'),
+    createContext: () => context(),
+    onError: (opts) => handleTrpcRouterError(opts, 'trpc'),
+  });
+  expect(response.status === 404).toBe(true);
+  expect(events().length === 1 && events()[0].errorCode === 'NOT_FOUND' && events()[0].level === 30).toBe(true);
+  expect(lines.join('').includes('SYNTHETIC_PRIVATE')).toBe(false);
+});
+
+it('serves real loopback HTTP with integrated tRPC and file helper while external network stays blocked', async () => {
+  allowRuntimeLogsLoopback();
+  expect(() => connect(443, 'example.invalid')).toThrow('LOCAL_TEST_NETWORK_BLOCKED');
+  const { serve } = await import('@hono/node-server');
+  const { trpcServer } = await import('@hono/trpc-server');
+  const { procedure, router } = await import('../../trpc/server/trpc');
+  const { handleTrpcRouterError } = await import('../../trpc/utils/trpc-error-handler');
+  const { handleEnvelopeItemFileRequest } = await import('../../../apps/remix/server/api/files/files.helpers');
+  const { DocumentStatus, DocumentDataType } = await import('@prisma/client');
+  const app = new Hono<HonoEnv>()
+    .get('/api/files/token/:token/download', (c) => {
+      c.set('logger', sink.child({ requestPath: c.req.path, ipAddress: '192.0.2.42', userAgent: 'SYNTHETIC_UA' }));
+      c.header('x-local-header', 'preserved');
+      return handleEnvelopeItemFileRequest({
+        title: 'Local.pdf',
+        documentData: { type: DocumentDataType.S3_PATH, data: 'local', initialData: 'local' },
+        version: 'signed',
+        status: DocumentStatus.COMPLETED,
+        isDownload: true,
+        context: c,
+      });
+    })
+    .use(
+      '/api/trpc/*',
+      trpcServer({
+        endpoint: '/api/trpc',
+        router: router({ local: procedure.query(() => 'local-ok') }),
+        createContext: () => context(),
+        onError: (opts) => handleTrpcRouterError(opts, 'trpc'),
+      }),
+    );
+  const server = serve({ fetch: app.fetch, hostname: '127.0.0.1', port: 0 });
+  try {
+    if (!server.listening) {
+      await new Promise<void>((resolve) => server.once('listening', resolve));
+    }
+    const address = server.address();
+    if (!address || typeof address === 'string') {
+      throw new Error('LOCAL_TEST_ADDRESS_MISSING');
+    }
+    const response = await fetch(`http://127.0.0.1:${address.port}/api/trpc/local`);
+    expect(response.status === 200).toBe(true);
+    expect((await response.text()).includes('local-ok')).toBe(true);
+    expect(lines.length === 0).toBe(true);
+    storageRead.mockRejectedValueOnce(new Error('SYNTHETIC_STORAGE_PRIVATE_MESSAGE'));
+    const missing = await fetch(`http://127.0.0.1:${address.port}/api/files/token/SYNTHETIC_TOKEN/download`);
+    expect(missing.status === 404 && missing.headers.get('x-local-header') === 'preserved').toBe(true);
+    expect(JSON.stringify(await missing.json()) === JSON.stringify({ error: 'File not found' })).toBe(true);
+    expect(lines.length === 1).toBe(true);
+    expect(/SYNTHETIC|192\.0\.2\.42|requestPath|ipAddress|userAgent/.test(lines.join(''))).toBe(false);
+    await expect(fetch('https://example.invalid')).rejects.toThrow('LOCAL_TEST_NETWORK_BLOCKED');
+  } finally {
+    if ('closeAllConnections' in server) {
+      server.closeAllConnections();
+    }
+    await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+  }
 });
 
 it('silences the actual fast tRPC query entry and resolver parameter logs', async () => {
@@ -224,7 +463,10 @@ it('API v1 thrown errors preserve the existing 401 and 429 responses', async () 
     );
     expect(result.status).toBe(failure instanceof AppError ? 429 : 401);
     if (result.status === 429) {
-      expect(result.headers).toEqual({ 'retry-after': '1' });
+      expect('headers' in result).toBe(true);
+      if ('headers' in result) {
+        expect(result.headers).toEqual({ 'retry-after': '1' });
+      }
     }
   }
   expect(events()).toHaveLength(2);
@@ -243,7 +485,7 @@ it('retains adapter failures before context/middleware without serializing error
     },
     'apiV2',
   );
-  expect(events()).toMatchObject([{ evento: 'documenso.rpc.adapter_failure', source: 'apiV2' }]);
+  expect(events()).toMatchObject([{ evento: 'documenso.rpc.failed', source: 'apiV2' }]);
   expect(lines.join('')).not.toContain('synthetic');
 });
 
@@ -299,5 +541,3 @@ it('retains an exception in a direct API v2 handler without changing its error r
   expect(events()).toMatchObject([{ hasFailure: true, success: false }]);
   expect(lines.join('')).not.toContain('synthetic-private');
 });
-
-import { restoreRuntimeLogsNetwork } from '../../../scripts/runtime-logs-network-block';
